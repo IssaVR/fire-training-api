@@ -1,5 +1,6 @@
 const cors = require("cors");
 const express = require("express");
+const https = require("https");
 const { Pool } = require("pg");
 
 const app = express();
@@ -216,6 +217,51 @@ function parseFeedback(text, fallback) {
   }
 }
 
+function postJson(url, headers, body) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const payload = JSON.stringify(body);
+    const request = https.request(
+      {
+        method: "POST",
+        hostname: target.hostname,
+        path: target.pathname + target.search,
+        headers: {
+          ...headers,
+          "Content-Length": Buffer.byteLength(payload)
+        }
+      },
+      (response) => {
+        let data = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk) => {
+          data += chunk;
+        });
+        response.on("end", () => {
+          resolve({
+            ok: response.statusCode >= 200 && response.statusCode < 300,
+            status: response.statusCode,
+            text: data
+          });
+        });
+      }
+    );
+
+    request.on("error", reject);
+    request.write(payload);
+    request.end();
+  });
+}
+
+function safeOpenAiError(message) {
+  try {
+    const parsed = JSON.parse(message);
+    return clean(parsed && parsed.error && parsed.error.message, "OpenAI request failed").slice(0, 300);
+  } catch (error) {
+    return clean(message, "OpenAI request failed").slice(0, 300);
+  }
+}
+
 app.get("/health", (req, res) => {
   res.json({ ok: true, service: "fire-training-api" });
 });
@@ -313,13 +359,13 @@ app.post("/api/reports/ai-feedback", async (req, res, next) => {
       return;
     }
 
-    const response = await fetch("https://api.openai.com/v1/responses", {
-      method: "POST",
-      headers: {
+    const response = await postJson(
+      "https://api.openai.com/v1/responses",
+      {
         "Authorization": `Bearer ${openAiApiKey}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({
+      {
         model: openAiModel,
         reasoning: { effort: "low" },
         max_output_tokens: 900,
@@ -331,17 +377,24 @@ app.post("/api/reports/ai-feedback", async (req, res, next) => {
           "strengths, improvements, and nextSteps must be arrays of short strings."
         ].join(" "),
         input: `Training report data:\n${JSON.stringify(report, null, 2)}`
-      })
-    });
+      }
+    );
 
     if (!response.ok) {
-      const message = await response.text();
-      console.error("OpenAI request failed", response.status, message);
-      res.status(502).json({ feedback: fallback, generatedBy: "local-fallback", openAiError: "OpenAI request failed" });
+      const safeMessage = safeOpenAiError(response.text);
+      console.error("OpenAI request failed", response.status, safeMessage);
+      res.json({
+        feedback: {
+          ...fallback,
+          trainerNotes: `OpenAI did not generate feedback yet: ${safeMessage}`
+        },
+        generatedBy: "local-fallback",
+        openAiError: safeMessage
+      });
       return;
     }
 
-    const payload = await response.json();
+    const payload = JSON.parse(response.text);
     const feedback = parseFeedback(extractOpenAiText(payload), fallback);
     res.json({ feedback, generatedBy: openAiModel });
   } catch (error) {
